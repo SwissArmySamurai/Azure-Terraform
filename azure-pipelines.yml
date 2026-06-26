@@ -1,0 +1,128 @@
+trigger:
+  branches:
+    include:
+      - main
+
+variables:
+  TF_VERSION: "1.7.5"
+  TF_WORKING_DIR: "."
+  TFSTATE_RG: "rg-storage"
+  TFSTATE_SA: "tfstatezpp11zvd"
+  TFSTATE_CONTAINER: "tfstate"
+  TFSTATE_KEY: "envs/prod/terraform.tfstate"
+  ARM_SERVICE_CONNECTION: "Terraform Pipeline"
+
+stages:
+- stage: Plan
+  displayName: Terraform Plan
+  jobs:
+  - job: plan
+    pool:
+      vmImage: "ubuntu-latest"
+    steps:
+    - checkout: self
+
+    - task: AzureCLI@2
+      displayName: "Terraform plan"
+      inputs:
+        azureSubscription: "$(ARM_SERVICE_CONNECTION)"
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -euo pipefail
+
+          echo "Backend RG: $(TFSTATE_RG)"
+          echo "Backend SA: $(TFSTATE_SA)"
+          echo "Backend container: $(TFSTATE_CONTAINER)"
+          echo "Backend key: $(TFSTATE_KEY)"
+
+          TF_VERSION="$(TF_VERSION)"
+          ZIP="terraform_${TF_VERSION}_linux_amd64.zip"
+          URL="https://releases.hashicorp.com/terraform/${TF_VERSION}/${ZIP}"
+
+          echo "Installing Terraform ${TF_VERSION} from: ${URL}"
+          curl -fL --retry 5 --retry-delay 2 -o tf.zip "${URL}"
+
+          echo "Downloaded tf.zip:"
+          ls -lh tf.zip
+          file tf.zip
+          unzip -t tf.zip >/dev/null
+
+          sudo unzip -o tf.zip -d /usr/local/bin >/dev/null
+          terraform -version
+
+          cd "$(System.DefaultWorkingDirectory)/$(TF_WORKING_DIR)"
+          echo "Working dir: $(pwd)"
+          ls -la
+
+          terraform init \
+            -reconfigure \
+            -backend-config="resource_group_name=$(TFSTATE_RG)" \
+            -backend-config="storage_account_name=$(TFSTATE_SA)" \
+            -backend-config="container_name=$(TFSTATE_CONTAINER)" \
+            -backend-config="key=$(TFSTATE_KEY)" \
+            -upgrade
+
+          terraform validate
+          terraform plan -out=tfplan
+
+    - publish: $(System.DefaultWorkingDirectory)/$(TF_WORKING_DIR)/tfplan
+      artifact: tfplan
+      displayName: "Publish tfplan artifact"
+
+- stage: Apply
+  displayName: Terraform Apply
+  dependsOn: Plan
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - deployment: apply
+    environment: "prod"
+    strategy:
+      runOnce:
+        deploy:
+          pool:
+            vmImage: "ubuntu-latest"
+          steps:
+          - checkout: self
+
+          - download: current
+            artifact: tfplan
+
+          - task: AzureCLI@2
+            displayName: "Terraform apply"
+            inputs:
+              azureSubscription: "$(ARM_SERVICE_CONNECTION)"
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+
+                echo "Backend RG: $(TFSTATE_RG)"
+                echo "Backend SA: $(TFSTATE_SA)"
+                echo "Backend container: $(TFSTATE_CONTAINER)"
+                echo "Backend key: $(TFSTATE_KEY)"
+
+                TF_VERSION="$(TF_VERSION)"
+                ZIP="terraform_${TF_VERSION}_linux_amd64.zip"
+                URL="https://releases.hashicorp.com/terraform/${TF_VERSION}/${ZIP}"
+
+                echo "Installing Terraform ${TF_VERSION} from: ${URL}"
+                curl -fL --retry 5 --retry-delay 2 -o tf.zip "${URL}"
+                unzip -t tf.zip >/dev/null
+                sudo unzip -o tf.zip -d /usr/local/bin >/dev/null
+                terraform -version
+
+                cd "$(System.DefaultWorkingDirectory)/$(TF_WORKING_DIR)"
+                echo "Working dir: $(pwd)"
+                ls -la
+
+                terraform init \
+                  -reconfigure \
+                  -backend-config="resource_group_name=$(TFSTATE_RG)" \
+                  -backend-config="storage_account_name=$(TFSTATE_SA)" \
+                  -backend-config="container_name=$(TFSTATE_CONTAINER)" \
+                  -backend-config="key=$(TFSTATE_KEY)" \
+                  -upgrade
+
+                echo "Applying saved plan..."
+                terraform apply -auto-approve "$(Pipeline.Workspace)/tfplan/tfplan"
